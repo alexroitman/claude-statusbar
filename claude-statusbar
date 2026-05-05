@@ -1,0 +1,138 @@
+#!/usr/bin/env zsh
+# Claude Code statusLine — robbyrussell Oh My Zsh theme style
+# Input: JSON via stdin with cwd, workspace, model, cost, context, etc.
+
+input=$(cat)
+cwd=$(echo "$input" | jq -r '.cwd // .workspace.current_dir // ""')
+
+# Shorten home directory to ~
+cwd="${cwd/#$HOME/~}"
+dirname="${cwd:t}"
+
+# ANSI colors (these will be dimmed by Claude Code)
+RESET='\033[0m'
+BOLD='\033[1m'
+GREEN='\033[32m'
+CYAN='\033[36m'
+RED='\033[31m'
+YELLOW='\033[33m'
+DIM='\033[2m'
+
+# Arrow (robbyrussell uses bold green ➜)
+arrow="$(printf '%b' "${BOLD}${GREEN}➜${RESET}")"
+
+# Directory name (cyan bold)
+dir_part="$(printf '%b' "  ${BOLD}${CYAN}${dirname}${RESET}")"
+
+# Git: branch, dirty indicator, ahead commits
+git_part=""
+real_cwd="${cwd/#\~/$HOME}"
+branch=$(git -C "$real_cwd" rev-parse --abbrev-ref HEAD 2>/dev/null)
+if [[ -n "$branch" ]]; then
+  dirty=""
+  if ! git -C "$real_cwd" diff --quiet 2>/dev/null || \
+     ! git -C "$real_cwd" diff --cached --quiet 2>/dev/null || \
+     [[ -n "$(git -C "$real_cwd" ls-files --others --exclude-standard 2>/dev/null)" ]]; then
+    dirty=" $(printf '%b' "${RED}✗${RESET}")"
+  fi
+
+  # Commits ahead of remote
+  ahead=$(git -C "$real_cwd" rev-list --count @{u}..HEAD 2>/dev/null)
+  ahead_part=""
+  if [[ -n "$ahead" && "$ahead" -gt 0 ]]; then
+    ahead_part=" $(printf '%b' "${CYAN}↑${ahead}${RESET}")"
+  fi
+
+  git_part=" $(printf '%b' "git:(${RED}${branch}${RESET})")${dirty}${ahead_part}"
+fi
+
+# Right side segments
+right_parts=()
+
+# Model (short name, strip "Claude " prefix)
+model_display=$(echo "$input" | jq -r '.model.display_name // ""')
+model_display="${model_display#Claude }"
+if [[ -n "$model_display" ]]; then
+  right_parts+=("$(printf '%b' "${BOLD}${CYAN}${model_display}${RESET}")")
+fi
+
+# Rate limits: 5-hour and 7-day usage (if available in JSON input)
+five_h=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage // empty' 2>/dev/null)
+seven_d=$(echo "$input" | jq -r '.rate_limits.seven_day.used_percentage // empty' 2>/dev/null)
+limits_parts=()
+if [[ -n "$five_h" ]]; then
+  fh_int=$(printf '%.0f' "$five_h")
+  limits_parts+=("5h:${fh_int}%")
+fi
+if [[ -n "$seven_d" ]]; then
+  sd_int=$(printf '%.0f' "$seven_d")
+  limits_parts+=("7d:${sd_int}%")
+fi
+if [[ ${#limits_parts[@]} -gt 0 ]]; then
+  limits_str="${(j: · :)limits_parts}"
+  right_parts+=("$(printf '%b' "${DIM}${limits_str}${RESET}")")
+fi
+
+# Cost
+cost=$(echo "$input" | jq -r '.session_cost_usd // empty')
+if [[ -n "$cost" ]]; then
+  cost_fmt=$(printf '%.3f' "$cost")
+  right_parts+=("$(printf '%b' "${DIM}\$${cost_fmt}${RESET}")")
+fi
+
+# Cache savings (tokens saved via cache reads)
+cache_read=$(echo "$input" | jq -r '.context_window.current_usage.cache_read_tokens // empty' 2>/dev/null)
+if [[ -n "$cache_read" && "$cache_read" -gt 0 ]]; then
+  if (( cache_read >= 1000 )); then
+    cache_fmt=$(printf '%.1fk' "$(echo "scale=1; $cache_read / 1000" | bc)")
+  else
+    cache_fmt="${cache_read}"
+  fi
+  right_parts+=("$(printf '%b' "${DIM}~${cache_fmt} cached${RESET}")")
+fi
+
+# Per-turn token usage (input/output from last API call)
+turn_in=$(echo "$input" | jq -r '.context_window.current_usage.input_tokens // empty')
+turn_out=$(echo "$input" | jq -r '.context_window.current_usage.output_tokens // empty')
+if [[ -n "$turn_in" && -n "$turn_out" ]]; then
+  fmt_tokens() {
+    local n=$1
+    if (( n >= 1000 )); then
+      printf '%.1fk' "$(echo "scale=1; $n / 1000" | bc)"
+    else
+      printf '%d' "$n"
+    fi
+  }
+  in_fmt=$(fmt_tokens "$turn_in")
+  out_fmt=$(fmt_tokens "$turn_out")
+  right_parts+=("$(printf '%b' "${DIM}↑${in_fmt} ↓${out_fmt}${RESET}")")
+fi
+
+# Context window usage % (color-coded: green/yellow/red)
+used_pct=$(echo "$input" | jq -r '.context_window.used_percentage // empty')
+if [[ -n "$used_pct" ]]; then
+  used_int=$(printf '%.0f' "$used_pct")
+  if (( used_int >= 80 )); then
+    ctx_color="$RED"
+  elif (( used_int >= 50 )); then
+    ctx_color="$YELLOW"
+  else
+    ctx_color="$GREEN"
+  fi
+  right_parts+=("$(printf '%b' "${ctx_color}${used_int}%%${RESET}")")
+fi
+
+# Join right parts with dim separator
+sep="$(printf '%b' "${DIM} · ${RESET}")"
+right=""
+for i in {1..${#right_parts[@]}}; do
+  [[ -n "$right" ]] && right+="$sep"
+  right+="${right_parts[$i]}"
+done
+
+# Final output: arrow dir git:(branch)  |  model · limits · cost · cached · tokens · ctx%
+if [[ -n "$right" ]]; then
+  printf '%b' "${arrow}${dir_part}${git_part}  $(printf '%b' "${DIM}│${RESET}")  ${right}"
+else
+  printf '%b' "${arrow}${dir_part}${git_part}"
+fi
